@@ -93,39 +93,59 @@ function main() {
     // TODO: เรียก AI จำแนกภาพที่นี่ ตอนนี้เชื่อหมวดที่ผู้ใช้ยืนยัน
     return doScan(q.uid, cat, typeof hash === 'string' ? hash.slice(0, 64) : null)
   }));
-  async function verifyTrashWithGemini(base64Data, mimeType, expectedCat) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) throw { code: 500, msg: 'ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์' };
+ async function verifyTrashWithGemini(base64Data, mimeType, expectedCat) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw { code: 500, msg: 'ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์' };
 
-    const prompt = [
-      'You are a strict trash verification classifier for GreenMind.',
-      'Classify the main object into one of: plastic, can, paper, glass, organic, ewaste, or none.',
-      'Reject screen captures, monitors, mobile screens, drawings/memes, or non-trash objects by setting is_valid=false.',
-      `User selected category: ${expectedCat}.`,
-      'Reply ONLY with JSON: {"is_valid":boolean,"detected_cat":"plastic|can|paper|glass|organic|ewaste|none","reason":"เหตุผลสั้นๆภาษาไทย"}'
-    ].join('\n');
+  const prompt = [
+    'You are a strict trash verification classifier for GreenMind.',
+    'Identify whether the image shows a REAL physical trash or recyclable item ready for disposal or recycling.',
+    'Classify into ONLY one of: plastic, can, paper, glass, organic, ewaste, or none.',
+    'STRICTLY set is_valid=false and detected_cat="none" for:',
+    '- signs, banners, booths, posters, flyers, ads, walls, buildings, rooms, scenery, people, or non-trash objects',
+    '- photos of screens, monitors, phones, screenshots, illustrations, cartoons, memes, or printed graphics',
+    '- blurry, ambiguous, or uncertain objects (if confidence < 75, set is_valid=false and detected_cat="none")',
+    `User selected category: ${expectedCat}.`,
+    'Reply ONLY with JSON: {"is_valid":boolean,"detected_cat":"plastic|can|paper|glass|organic|ewaste|none","confidence":number,"reason":"เหตุผลสั้นๆภาษาไทย"}'
+  ].join('\n');
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const r = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType: mimeType || 'image/jpeg', data: base64Data } }
-          ]
-        }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
-      })
-    });
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const r = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: mimeType || 'image/jpeg', data: base64Data } }
+        ]
+      }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0.0,
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            is_valid: { type: 'BOOLEAN' },
+            detected_cat: {
+              type: 'STRING',
+              enum: ['plastic', 'can', 'paper', 'glass', 'organic', 'ewaste', 'none']
+            },
+            confidence: { type: 'NUMBER' },
+            reason: { type: 'STRING' }
+          },
+          required: ['is_valid', 'detected_cat', 'confidence', 'reason']
+        }
+      }
+    })
+  });
 
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw { code: 502, msg: j.error?.message || 'เรียก Gemini ไม่สำเร็จ' };
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw { code: 502, msg: j.error?.message || 'เรียก Gemini ไม่สำเร็จ' };
 
-    const txt = j.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    try { return JSON.parse(txt) } catch { throw { code: 502, msg: 'อ่านผลลัพธ์จาก AI ไม่สำเร็จ' } }
-  }
+  const txt = j.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  try { return JSON.parse(txt); } catch { throw { code: 502, msg: 'อ่านผลลัพธ์จาก AI ไม่สำเร็จ' }; }
+}
 
 app.post('/api/verify-trash', auth, act(async q => {
     const { cat, image } = q.body || {};
@@ -145,42 +165,14 @@ app.post('/api/verify-trash', auth, act(async q => {
     if (dup.rowCount) throw { code: 409, msg: 'รูปนี้เคยส่งแล้ว ลองถ่ายขยะชิ้นใหม่' };
 
     const ai = await verifyTrashWithGemini(base64Data, mimeType, cat);
-    if (!ai.is_valid || ai.detected_cat === 'none') {
-      throw { code: 400, msg: ai.reason || 'ไม่พบขยะที่ถูกต้องในภาพ หรือเป็นภาพหน้าจอ' };
+    const confidence = Number(ai.confidence ?? 0);
+    if (!ai.is_valid || ai.detected_cat === 'none' || confidence < 75) {
+      throw { code: 400, msg: ai.reason || 'ไม่พบขยะที่แน่ชัดในภาพ กรุณาถ่ายวัตถุขยะจริงให้ชัดเจน' };
     }
     if (ai.detected_cat !== cat) {
       throw { code: 400, msg: `AI ตรวจพบหมวด "${ai.detected_cat}" แต่คุณเลือก "${cat}"` };
     }
-
-    return doScan(q.uid, cat, serverHash);
-            }));
-
-  app.post('/api/verify-trash', auth, act(async q => {
-    const { cat, image } = q.body || {};
-    if (!CATS.includes(cat)) throw { code: 400, msg: 'หมวดขยะไม่ถูกต้อง' };
-
-    const m = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(image || ''));
-    if (!m) throw { code: 400, msg: 'ไม่พบรูปภาพหรือรูปแบบไม่รองรับ' };
-
-    const mimeType = m[1] === 'image/jpg' ? 'image/jpeg' : m[1];
-    const base64Data = m[2];
-    const buf = Buffer.from(base64Data, 'base64');
-    if (buf.length < 200 || buf.length > 750000) throw { code: 400, msg: 'ขนาดรูปภาพไม่เหมาะสม' };
-
-    const serverHash = crypto.createHash('sha256').update(buf).digest('hex');
-
-    const dup = await pool.query('select 1 from scans where uid=$1 and hash=$2 limit 1', [q.uid, serverHash]);
-    if (dup.rowCount) throw { code: 409, msg: 'รูปนี้เคยส่งแล้ว ลองถ่ายขยะชิ้นใหม่' };
-
-    const ai = await verifyTrashWithGemini(base64Data, mimeType, cat);
-    if (!ai.is_valid || ai.detected_cat === 'none') {
-      throw { code: 400, msg: ai.reason || 'ไม่พบขยะที่ถูกต้องในภาพ หรือเป็นภาพหน้าจอ' };
-    }
-    if (ai.detected_cat !== cat) {
-      throw { code: 400, msg: `AI ตรวจพบหมวด "${ai.detected_cat}" แต่คุณเลือก "${cat}"` };
-    }
-
-    return doScan(q.uid, cat, serverHash);
+return doScan(q.uid, cat, serverHash);
   }));
   app.post('/api/water', auth, act(q => doWater(q.uid)));
   app.post('/api/exchange', auth, act(q => doExchange(q.uid, Math.min(50, Math.max(1, parseInt((q.body || {}).n) || 1)))));
