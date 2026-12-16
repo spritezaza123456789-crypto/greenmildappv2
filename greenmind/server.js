@@ -55,7 +55,17 @@ function main() {
   const act = f => async (q, s) => { try { s.json(await f(q)) } catch (e) { if (typeof e.code === 'number') s.status(e.code).json({ error: e.msg }); else { console.error(e); s.status(500).json({ error: 'เกิดข้อผิดพลาดในระบบ' }) } } };
   const app = express(); app.set('trust proxy', 1);
   const jSmall = express.json({ limit: '10kb' }), jBig = express.json({ limit: '120kb' }), jVerify = express.json({ limit: '1mb' });
-  app.use(helmet(), compression(), (q, s, n) => (q.method === 'POST' && q.path === '/api/avatar' ? jBig : q.method === 'POST' && q.path === '/api/verify-trash' ? jVerify : jSmall)(q, s, n));
+ app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      imgSrc: ["'self'", "data:", "blob:"],
+      connectSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+    },
+  },
+}), compression(), (q, s, n) => (q.method === 'POST' && q.path === '/api/avatar' ? jBig : q.method === 'POST' && q.path === '/api/verify-trash' ? jVerify : jSmall)(q, s, n));
   app.get('/healthz', async (q, s) => { try { await pool.query('select 1'); s.json({ ok: true }) } catch { s.status(503).json({ ok: false }) } });
   app.use('/api', rateLimit({ windowMs: 60000, limit: 600 }));
   const lim = rateLimit({ windowMs: 15 * 60000, limit: 40, message: { error: 'ลองใหม่อีกครั้งในอีกสักครู่' } });
@@ -143,7 +153,7 @@ app.post('/api/verify-trash', auth, act(async q => {
     }
 
     return doScan(q.uid, cat, serverHash);
-  }));
+            }));
 
   app.post('/api/verify-trash', auth, act(async q => {
     const { cat, image } = q.body || {};
